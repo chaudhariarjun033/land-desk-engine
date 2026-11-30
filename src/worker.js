@@ -60,11 +60,12 @@ async function handleAdmin(req, env, path) {
   }
   if (path.startsWith("/api/admin/ix/") && req.method === "GET") return handleInstantly(env, path, req);
   if (path === "/api/admin/ix/campaigns/draft" && req.method === "POST") return createDraftCampaign(env, req);
+  if (path === "/api/admin/ix/campaigns/draft-copy" && req.method === "POST") return updateDraftCopy(env, req);
   return json({ ok: false, error: "not_found" }, 404);
 }
 
 // ---- Instantly connector v2 (Nov 30 2026) ----
-// Reads (GET) + ONE write: create a campaign as a DRAFT. There is deliberately NO code that activates,
+// Reads (GET) + two writes, both DRAFT-ONLY: create a campaign as a draft, and replace the copy of a campaign that is still a draft. There is deliberately NO code that activates,
 // resumes or sends a campaign, adds leads, or deletes anything. Launch stays a manual step Boss approves.
 // The key lives only in the Cloudflare secret INSTANTLY_API_KEY and is never returned or logged.
 const IX = "https://api.instantly.ai/api/v2";
@@ -97,19 +98,39 @@ async function handleInstantly(env, path, req) {
   }
   return json({ ok: false, error: "not_found" }, 404);
 }
+// Replace the email copy of a campaign that is STILL A DRAFT (status 0). Refuses anything that has ever launched.
+async function updateDraftCopy(env, req) {
+  if (!(typeof env.INSTANTLY_API_KEY === "string" && env.INSTANTLY_API_KEY.length > 10)) return json({ ok: false, error: "no_key" }, 200);
+  const c = await req.json().catch(() => null);
+  const id = c && c.id;
+  if (!/^[0-9a-f-]{36}$/i.test(id || "")) return json({ ok: false, error: "id" }, 400);
+  const cur = await ixGet(env, "/campaigns/" + id);
+  if (cur.status !== 200) return json({ ok: false, error: "campaign_not_found" }, 200);
+  if (cur.body.status !== 0) return json({ ok: false, error: "campaign is not a draft; copy changes after launch need Boss in the Instantly app" }, 200);
+  const err = checkCopy(c.sequences);
+  if (err) return json({ ok: false, error: err }, 400);
+  const r = await fetch(IX + "/campaigns/" + id, { method: "PATCH", headers: { authorization: "Bearer " + env.INSTANTLY_API_KEY, "content-type": "application/json" }, body: JSON.stringify({ sequences: c.sequences }) });
+  const out = await r.json().catch(() => ({}));
+  return json({ ok: r.status === 200, instantlyStatus: r.status, status: out.status, error: r.status === 200 ? undefined : out.message || "instantly_error" });
+}
+function checkCopy(sequences) {
+  const steps = (((sequences || [])[0] || {}).steps) || [];
+  if (!steps.length || steps.length > 10) return "steps";
+  for (const st of steps) for (const v of st.variants || []) {
+    const b = String(v.body || "");
+    if (!b.includes("Chaudhari Investments LLC") || !b.includes("847 Jameson Ct E") || !/reply "no"/i.test(b)) return "every email needs the CAN-SPAM footer";
+    if (/https?:\/\//i.test(b)) return "no links allowed";
+  }
+  return null;
+}
 const SENDERS = new Set(["arjun@ccinvholdings.com", "parth@ccinvland.com"]);
 async function createDraftCampaign(env, req) {
   if (!(typeof env.INSTANTLY_API_KEY === "string" && env.INSTANTLY_API_KEY.length > 10)) return json({ ok: false, error: "no_key" }, 200);
   const c = await req.json().catch(() => null);
   if (!c || typeof c.name !== "string" || !/^FL-[A-Za-z]+-[A-Za-z]+-v\d+(\.\d+)?$/.test(c.name)) return json({ ok: false, error: "name must look like FL-Marion-Regular-v3" }, 400);
   if (!Array.isArray(c.email_list) || !c.email_list.length || !c.email_list.every((e) => SENDERS.has(e))) return json({ ok: false, error: "senders must be parth@ccinvland.com / arjun@ccinvholdings.com only" }, 400);
-  const steps = (((c.sequences || [])[0] || {}).steps) || [];
-  if (!steps.length || steps.length > 10) return json({ ok: false, error: "steps" }, 400);
-  const FOOT = "Chaudhari Investments LLC";
-  for (const st of steps) for (const v of st.variants || []) {
-    if (!String(v.body || "").includes(FOOT) || !String(v.body).includes("847 Jameson Ct E") || !/reply "no"/i.test(v.body)) return json({ ok: false, error: "every email needs the CAN-SPAM footer" }, 400);
-    if (/https?:\/\//i.test(v.body)) return json({ ok: false, error: "no links allowed" }, 400);
-  }
+  const copyErr = checkCopy(c.sequences);
+  if (copyErr) return json({ ok: false, error: copyErr }, 400);
   // Safety settings are forced here no matter what the caller sent.
   const body = { ...c, open_tracking: false, link_tracking: false, text_only: true, first_email_text_only: true, stop_on_reply: true,
     stop_on_auto_reply: false, stop_for_company: false, allow_risky_contacts: false, disable_bounce_protect: false,
