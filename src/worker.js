@@ -58,6 +58,35 @@ async function handleAdmin(req, env, path) {
     await env.DB.batch(ids.map((id) => env.DB.prepare("DELETE FROM site_leads WHERE id=?1").bind(String(id))));
     return json({ ok: true, deleted: ids.length });
   }
+  if (path.startsWith("/api/admin/ix/") && req.method === "GET") return handleInstantly(env, path);
+  return json({ ok: false, error: "not_found" }, 404);
+}
+
+// ---- Instantly connector v1: READ-ONLY (Nov 30 2026) ----
+// Only GET requests to Instantly exist in this file. Nothing here can create, change, start or send anything.
+// The key lives only in the Cloudflare secret INSTANTLY_API_KEY and is never returned or logged.
+const IX = "https://api.instantly.ai/api/v2";
+async function ixGet(env, p) {
+  const r = await fetch(IX + p, { method: "GET", headers: { authorization: "Bearer " + env.INSTANTLY_API_KEY } });
+  const body = await r.json().catch(() => ({}));
+  return { status: r.status, body };
+}
+async function handleInstantly(env, path) {
+  const keyPresent = typeof env.INSTANTLY_API_KEY === "string" && env.INSTANTLY_API_KEY.length > 10;
+  if (!keyPresent) return json({ ok: false, keyPresent, readOnly: true, error: "INSTANTLY_API_KEY secret not set in Cloudflare" }, 200);
+  if (path === "/api/admin/ix/status") {
+    const a = await ixGet(env, "/accounts?limit=100");
+    if (a.status !== 200) return json({ ok: false, keyPresent, readOnly: true, instantlyStatus: a.status, error: (a.body && (a.body.message || a.body.error)) || "instantly_error" }, 200);
+    const items = Array.isArray(a.body.items) ? a.body.items : [];
+    const accounts = items.map((x) => ({ email: x.email, status: x.status, warmupStatus: x.warmup_status, warmupScore: x.stat_warmup_score, dailyLimit: x.daily_limit, setupPending: x.setup_pending }));
+    return json({ ok: true, keyPresent, readOnly: true, accounts });
+  }
+  if (path === "/api/admin/ix/campaigns") {
+    const c = await ixGet(env, "/campaigns?limit=100");
+    if (c.status !== 200) return json({ ok: false, readOnly: true, instantlyStatus: c.status }, 200);
+    const items = Array.isArray(c.body.items) ? c.body.items : [];
+    return json({ ok: true, readOnly: true, campaigns: items.map((x) => ({ id: x.id, name: x.name, status: x.status })) });
+  }
   return json({ ok: false, error: "not_found" }, 404);
 }
 
