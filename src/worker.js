@@ -61,6 +61,7 @@ async function handleAdmin(req, env, path) {
   if (path.startsWith("/api/admin/ix/") && req.method === "GET") return handleInstantly(env, path, req);
   if (path === "/api/admin/ix/campaigns/draft" && req.method === "POST") return createDraftCampaign(env, req);
   if (path === "/api/admin/ix/campaigns/draft-copy" && req.method === "POST") return updateDraftCopy(env, req);
+  if (path === "/api/admin/ix/leads/add-to-draft" && req.method === "POST") return addLeadsToDraft(env, req);
   return json({ ok: false, error: "not_found" }, 404);
 }
 
@@ -122,6 +123,27 @@ function checkCopy(sequences) {
     if (/https?:\/\//i.test(b)) return "no links allowed";
   }
   return null;
+}
+// Add leads to a campaign that is STILL A DRAFT. Max 50 per call. Each lead needs a first name (no "there" fallback).
+const VAR_KEYS = ["area", "acres", "county", "lotPlace", "list", "leadId"];
+async function addLeadsToDraft(env, req) {
+  if (!(typeof env.INSTANTLY_API_KEY === "string" && env.INSTANTLY_API_KEY.length > 10)) return json({ ok: false, error: "no_key" }, 200);
+  const c = await req.json().catch(() => null);
+  if (!c || !/^[0-9a-f-]{36}$/i.test(c.campaignId || "") || !Array.isArray(c.leads) || !c.leads.length || c.leads.length > 50) return json({ ok: false, error: "campaignId + 1-50 leads" }, 400);
+  const cur = await ixGet(env, "/campaigns/" + c.campaignId);
+  if (cur.status !== 200) return json({ ok: false, error: "campaign_not_found" }, 200);
+  if (cur.body.status !== 0) return json({ ok: false, error: "campaign is not a draft" }, 200);
+  const results = [];
+  for (const l of c.leads) {
+    const email = String(l.email || "").trim().toLowerCase();
+    if (!/^[^@\s]+@[^@\s]+\.[a-z]{2,}$/.test(email) || !String(l.firstName || "").trim()) { results.push({ email, ok: false, error: "email/firstName" }); continue; }
+    const vars = {}; for (const k of VAR_KEYS) if (l[k] != null) vars[k] = String(l[k]);
+    const r = await fetch(IX + "/leads", { method: "POST", headers: { authorization: "Bearer " + env.INSTANTLY_API_KEY, "content-type": "application/json" },
+      body: JSON.stringify({ campaign: c.campaignId, email, first_name: String(l.firstName).trim(), last_name: String(l.lastName || "").trim(), custom_variables: vars, skip_if_in_workspace: true }) });
+    const out = await r.json().catch(() => ({}));
+    results.push({ email, ok: r.status === 200, id: out.id, error: r.status === 200 ? undefined : out.message || r.status });
+  }
+  return json({ ok: results.every((x) => x.ok), results });
 }
 const SENDERS = new Set(["arjun@ccinvholdings.com", "parth@ccinvland.com"]);
 async function createDraftCampaign(env, req) {
