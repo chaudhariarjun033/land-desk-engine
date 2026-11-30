@@ -58,12 +58,14 @@ async function handleAdmin(req, env, path) {
     await env.DB.batch(ids.map((id) => env.DB.prepare("DELETE FROM site_leads WHERE id=?1").bind(String(id))));
     return json({ ok: true, deleted: ids.length });
   }
-  if (path.startsWith("/api/admin/ix/") && req.method === "GET") return handleInstantly(env, path);
+  if (path.startsWith("/api/admin/ix/") && req.method === "GET") return handleInstantly(env, path, req);
+  if (path === "/api/admin/ix/campaigns/draft" && req.method === "POST") return createDraftCampaign(env, req);
   return json({ ok: false, error: "not_found" }, 404);
 }
 
-// ---- Instantly connector v1: READ-ONLY (Nov 30 2026) ----
-// Only GET requests to Instantly exist in this file. Nothing here can create, change, start or send anything.
+// ---- Instantly connector v2 (Nov 30 2026) ----
+// Reads (GET) + ONE write: create a campaign as a DRAFT. There is deliberately NO code that activates,
+// resumes or sends a campaign, adds leads, or deletes anything. Launch stays a manual step Boss approves.
 // The key lives only in the Cloudflare secret INSTANTLY_API_KEY and is never returned or logged.
 const IX = "https://api.instantly.ai/api/v2";
 async function ixGet(env, p) {
@@ -71,7 +73,7 @@ async function ixGet(env, p) {
   const body = await r.json().catch(() => ({}));
   return { status: r.status, body };
 }
-async function handleInstantly(env, path) {
+async function handleInstantly(env, path, req) {
   const keyPresent = typeof env.INSTANTLY_API_KEY === "string" && env.INSTANTLY_API_KEY.length > 10;
   if (!keyPresent) return json({ ok: false, keyPresent, readOnly: true, error: "INSTANTLY_API_KEY secret not set in Cloudflare" }, 200);
   if (path === "/api/admin/ix/status") {
@@ -81,6 +83,12 @@ async function handleInstantly(env, path) {
     const accounts = items.map((x) => ({ email: x.email, status: x.status, warmupStatus: x.warmup_status, warmupScore: x.stat_warmup_score, dailyLimit: x.daily_limit, setupPending: x.setup_pending }));
     return json({ ok: true, keyPresent, readOnly: true, accounts });
   }
+  if (path === "/api/admin/ix/campaign") {
+    const id = new URL(req.url).searchParams.get("id") || "";
+    if (!/^[0-9a-f-]{36}$/i.test(id)) return json({ ok: false, error: "id" }, 400);
+    const c = await ixGet(env, "/campaigns/" + id);
+    return json({ ok: c.status === 200, readOnly: true, campaign: c.body }, 200);
+  }
   if (path === "/api/admin/ix/campaigns") {
     const c = await ixGet(env, "/campaigns?limit=100");
     if (c.status !== 200) return json({ ok: false, readOnly: true, instantlyStatus: c.status }, 200);
@@ -88,6 +96,28 @@ async function handleInstantly(env, path) {
     return json({ ok: true, readOnly: true, campaigns: items.map((x) => ({ id: x.id, name: x.name, status: x.status })) });
   }
   return json({ ok: false, error: "not_found" }, 404);
+}
+const SENDERS = new Set(["arjun@ccinvholdings.com", "parth@ccinvland.com"]);
+async function createDraftCampaign(env, req) {
+  if (!(typeof env.INSTANTLY_API_KEY === "string" && env.INSTANTLY_API_KEY.length > 10)) return json({ ok: false, error: "no_key" }, 200);
+  const c = await req.json().catch(() => null);
+  if (!c || typeof c.name !== "string" || !/^FL-[A-Za-z]+-[A-Za-z]+-v\d+(\.\d+)?$/.test(c.name)) return json({ ok: false, error: "name must look like FL-Marion-Regular-v3" }, 400);
+  if (!Array.isArray(c.email_list) || !c.email_list.length || !c.email_list.every((e) => SENDERS.has(e))) return json({ ok: false, error: "senders must be parth@ccinvland.com / arjun@ccinvholdings.com only" }, 400);
+  const steps = (((c.sequences || [])[0] || {}).steps) || [];
+  if (!steps.length || steps.length > 10) return json({ ok: false, error: "steps" }, 400);
+  const FOOT = "Chaudhari Investments LLC";
+  for (const st of steps) for (const v of st.variants || []) {
+    if (!String(v.body || "").includes(FOOT) || !String(v.body).includes("847 Jameson Ct E") || !/reply "no"/i.test(v.body)) return json({ ok: false, error: "every email needs the CAN-SPAM footer" }, 400);
+    if (/https?:\/\//i.test(v.body)) return json({ ok: false, error: "no links allowed" }, 400);
+  }
+  // Safety settings are forced here no matter what the caller sent.
+  const body = { ...c, open_tracking: false, link_tracking: false, text_only: true, first_email_text_only: true, stop_on_reply: true,
+    stop_on_auto_reply: false, stop_for_company: false, allow_risky_contacts: false, disable_bounce_protect: false,
+    insert_unsubscribe_header: true, daily_limit: Math.min(Number(c.daily_limit) || 10, 20), daily_max_leads: Math.min(Number(c.daily_max_leads) || 5, 10) };
+  const r = await fetch(IX + "/campaigns", { method: "POST", headers: { authorization: "Bearer " + env.INSTANTLY_API_KEY, "content-type": "application/json" }, body: JSON.stringify(body) });
+  const out = await r.json().catch(() => ({}));
+  if (r.status !== 200) return json({ ok: false, instantlyStatus: r.status, error: out.message || out.error || "instantly_error", detail: out }, 200);
+  return json({ ok: true, id: out.id, name: out.name, status: out.status, note: "Created as draft. Engine has no activate code." });
 }
 
 const SEC_HEADERS = {
