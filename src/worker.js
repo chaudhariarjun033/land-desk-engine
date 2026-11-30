@@ -91,6 +91,14 @@ async function handleInstantly(env, path, req) {
     const c = await ixGet(env, "/campaigns/" + id);
     return json({ ok: c.status === 200, readOnly: true, campaign: c.body }, 200);
   }
+  if (path === "/api/admin/ix/emails") {
+    const q = new URL(req.url).searchParams; const cid = q.get("campaign") || "";
+    if (!/^[0-9a-f-]{36}$/i.test(cid)) return json({ ok: false, error: "campaign" }, 400);
+    const e = await ixGet(env, "/emails?limit=100&campaign_id=" + cid);
+    if (e.status !== 200) return json({ ok: false, instantlyStatus: e.status, error: e.body && e.body.message }, 200);
+    const items = Array.isArray(e.body.items) ? e.body.items : [];
+    return json({ ok: true, readOnly: true, emails: items.map((x) => ({ at: x.timestamp_email || x.timestamp_created, from: x.from_address_email || x.eaccount, to: x.to_address_email_list, subject: x.subject, step: x.step, type: x.ue_type, thread: x.thread_id, isReply: x.ue_type === 2 })) });
+  }
   if (path === "/api/admin/ix/campaigns") {
     const c = await ixGet(env, "/campaigns?limit=100");
     if (c.status !== 200) return json({ ok: false, readOnly: true, instantlyStatus: c.status }, 200);
