@@ -58,6 +58,7 @@ async function handleAdmin(req, env, path) {
     await env.DB.batch(ids.map((id) => env.DB.prepare("DELETE FROM site_leads WHERE id=?1").bind(String(id))));
     return json({ ok: true, deleted: ids.length });
   }
+  if (path === "/api/admin/tf/status" && req.method === "GET") return tracerfyStatus(env);
   if (path.startsWith("/api/admin/ix/") && req.method === "GET") return handleInstantly(env, path, req);
   if (path === "/api/admin/ix/campaigns/draft" && req.method === "POST") return createDraftCampaign(env, req);
   if (path === "/api/admin/ix/campaigns/draft-copy" && req.method === "POST") return updateDraftCopy(env, req);
@@ -296,3 +297,13 @@ export default {
     return page ? html(page) : html(NOT_FOUND, 404);
   },
 };
+
+// Tracerfy — read-only status. Key lives only in Cloudflare secret TRACERFY_API_KEY; never returned or logged.
+async function tracerfyStatus(env) {
+  const k = env.TRACERFY_API_KEY;
+  const keyPresent = typeof k === "string" && k.length > 10;
+  if (!keyPresent) return json({ ok: false, keyPresent, error: "TRACERFY_API_KEY secret not set in Cloudflare" }, 200);
+  const r = await fetch("https://tracerfy.com/v2/api/analytics/usage/", { headers: { authorization: "Bearer " + k } });
+  let b = null; try { b = await r.json(); } catch (e) {}
+  return json({ ok: r.ok, keyPresent, httpStatus: r.status, credits: b && b.balance ? b.balance.credits : null, creditsUsed: b && b.totals ? b.totals.credits_used : null }, 200);
+}
