@@ -59,6 +59,9 @@ async function handleAdmin(req, env, path) {
     return json({ ok: true, deleted: ids.length });
   }
   if (path === "/api/admin/tf/status" && req.method === "GET") return tracerfyStatus(env);
+  if (path === "/api/admin/tf/lookup" && req.method === "POST") return tracerfyLookup(env, req);
+  if (path === "/api/admin/tf/dnc" && req.method === "POST") return tracerfyDncStart(env, req);
+  if (path === "/api/admin/tf/dnc" && req.method === "GET") return tracerfyDncResult(env, url);
   if (path.startsWith("/api/admin/ix/") && req.method === "GET") return handleInstantly(env, path, req);
   if (path === "/api/admin/ix/campaigns/draft" && req.method === "POST") return createDraftCampaign(env, req);
   if (path === "/api/admin/ix/campaigns/draft-copy" && req.method === "POST") return updateDraftCopy(env, req);
@@ -306,4 +309,48 @@ async function tracerfyStatus(env) {
   const r = await fetch("https://tracerfy.com/v2/api/analytics/usage/", { headers: { authorization: "Bearer " + k } });
   let b = null; try { b = await r.json(); } catch (e) {}
   return json({ ok: r.ok, keyPresent, httpStatus: r.status, credits: b && b.balance ? b.balance.credits : null, creditsUsed: b && b.totals ? b.totals.credits_used : null }, 200);
+}
+
+// Tracerfy owner lookup at the owner's MAILING address (find_owner false + deed name). 5 credits per hit, 0 per miss.
+// Hard cap 20 records per call. Returns only what calling/emailing needs: no DOB, no age.
+const TF = "https://tracerfy.com";
+function tfKey(env) { const k = env.TRACERFY_API_KEY; return typeof k === "string" && k.length > 10 ? k : null; }
+async function tracerfyLookup(env, req) {
+  const k = tfKey(env); if (!k) return json({ ok: false, error: "no_key" }, 200);
+  const { records } = await req.json().catch(() => ({}));
+  if (!Array.isArray(records) || !records.length || records.length > 20) return json({ ok: false, error: "records 1-20" }, 400);
+  const out = [];
+  for (const x of records) {
+    if (!x.address || !x.city || !x.state || !x.first_name || !x.last_name) { out.push({ leadId: x.leadId, error: "missing fields" }); continue; }
+    const body = { address: x.address, city: x.city, state: x.state, zip: x.zip || "", find_owner: false, first_name: x.first_name, last_name: x.last_name };
+    const r = await fetch(TF + "/v1/api/trace/lookup/", { method: "POST", headers: { authorization: "Bearer " + k, "content-type": "application/json" }, body: JSON.stringify(body) });
+    let b = null; try { b = await r.json(); } catch (e) {}
+    if (!r.ok || !b) { out.push({ leadId: x.leadId, error: "http " + r.status }); continue; }
+    out.push({ leadId: x.leadId, hit: !!b.hit, credits: b.credits_deducted || 0,
+      persons: (b.persons || []).slice(0, 3).map(p => ({ first: p.first_name, last: p.last_name, full: p.full_name, deceased: !!p.deceased, owner: !!p.property_owner, litigator: !!p.litigator,
+        mail: p.mailing_address || null,
+        phones: (p.phones || []).map(f => ({ n: f.number, type: f.type, dnc: !!f.dnc, tcpa: !!f.tcpa, rank: f.rank })),
+        emails: (p.emails || []).map(e => ({ e: e.email, rank: e.rank })) })) });
+  }
+  return json({ ok: true, results: out });
+}
+// DNC scrub v2: national + state DNC + litigator. 1 credit per phone. Max 200 phones per call.
+async function tracerfyDncStart(env, req) {
+  const k = tfKey(env); if (!k) return json({ ok: false, error: "no_key" }, 200);
+  const { phones } = await req.json().catch(() => ({}));
+  if (!Array.isArray(phones) || !phones.length || phones.length > 200) return json({ ok: false, error: "phones 1-200" }, 400);
+  const r = await fetch(TF + "/v2/api/dnc/scrub/", { method: "POST", headers: { authorization: "Bearer " + k, "content-type": "application/json" }, body: JSON.stringify({ phones: phones.map(String) }) });
+  let b = null; try { b = await r.json(); } catch (e) {}
+  return json({ ok: r.ok, httpStatus: r.status, queueId: b && b.dnc_queue_id, phones: b && b.phones_to_check, raw: r.ok ? undefined : b }, 200);
+}
+async function tracerfyDncResult(env, url) {
+  const k = tfKey(env); if (!k) return json({ ok: false, error: "no_key" }, 200);
+  const id = (url.searchParams.get("id") || "").replace(/[^0-9]/g, ""); if (!id) return json({ ok: false, error: "id" }, 400);
+  const r = await fetch(TF + "/v2/api/dnc/queue/" + id, { headers: { authorization: "Bearer " + k } });
+  let b = null; try { b = await r.json(); } catch (e) {}
+  if (!b || !b.download_url) return json({ ok: r.ok, pending: true, status: b && b.status }, 200);
+  const c = await fetch(b.download_url); const t = await c.text();
+  const [h, ...rows] = t.trim().split(/\r?\n/); const cols = h.split(",").map(s => s.trim());
+  return json({ ok: true, pending: false, checked: b.phones_checked, clean: b.phones_clean, credits: b.credits_deducted,
+    rows: rows.map(l => { const v = l.split(","); const o = {}; cols.forEach((c2, i) => o[c2] = (v[i] || "").trim()); return o; }) });
 }
