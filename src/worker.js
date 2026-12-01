@@ -61,7 +61,7 @@ async function handleAdmin(req, env, path) {
   if (path === "/api/admin/tf/status" && req.method === "GET") return tracerfyStatus(env);
   if (path === "/api/admin/tf/lookup" && req.method === "POST") return tracerfyLookup(env, req);
   if (path === "/api/admin/tf/dnc" && req.method === "POST") return tracerfyDncStart(env, req);
-  if (path === "/api/admin/tf/dnc" && req.method === "GET") return tracerfyDncResult(env, url);
+  if (path === "/api/admin/tf/dnc" && req.method === "GET") return tracerfyDncResult(env, new URL(req.url));
   if (path.startsWith("/api/admin/ix/") && req.method === "GET") return handleInstantly(env, path, req);
   if (path === "/api/admin/ix/campaigns/draft" && req.method === "POST") return createDraftCampaign(env, req);
   if (path === "/api/admin/ix/campaigns/draft-copy" && req.method === "POST") return updateDraftCopy(env, req);
