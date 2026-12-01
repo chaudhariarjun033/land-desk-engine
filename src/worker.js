@@ -99,6 +99,15 @@ async function handleInstantly(env, path, req) {
     const items = Array.isArray(e.body.items) ? e.body.items : [];
     return json({ ok: true, readOnly: true, emails: items.map((x) => ({ at: x.timestamp_email || x.timestamp_created, from: x.from_address_email || x.eaccount, to: x.to_address_email_list, subject: x.subject, step: x.step, type: x.ue_type, thread: x.thread_id, isReply: x.ue_type === 2 })) });
   }
+  if (path === "/api/admin/ix/leads") {
+    // Read-only: Instantly's lead listing uses POST /leads/list but changes nothing.
+    const cid = new URL(req.url).searchParams.get("campaign") || "";
+    if (!/^[0-9a-f-]{36}$/i.test(cid)) return json({ ok: false, error: "campaign" }, 400);
+    const r = await fetch(IX + "/leads/list", { method: "POST", headers: { authorization: "Bearer " + env.INSTANTLY_API_KEY, "content-type": "application/json" }, body: JSON.stringify({ campaign: cid, limit: 100 }) });
+    const b = await r.json().catch(() => ({}));
+    const items = Array.isArray(b.items) ? b.items : [];
+    return json({ ok: r.status === 200, readOnly: true, leads: items.map((x) => ({ email: x.email, firstName: x.first_name, status: x.status, verification: x.verification_status, esp: x.esp_code, contacted: x.email_open_count, replies: x.email_reply_count, lastStep: x.last_step_from, interest: x.lt_interest_status, subsequence: x.subsequence_id })) });
+  }
   if (path === "/api/admin/ix/campaigns") {
     const c = await ixGet(env, "/campaigns?limit=100");
     if (c.status !== 200) return json({ ok: false, readOnly: true, instantlyStatus: c.status }, 200);
