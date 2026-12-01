@@ -2,3 +2,8 @@ node_modules/
 .wrangler/
 .admin_key
 .d1_id
+
+# skip-trace working files (owner contact data) never go to git
+top20_*.json
+call_list*.json
+lead_writes*.json
