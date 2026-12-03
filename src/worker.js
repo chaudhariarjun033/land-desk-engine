@@ -375,6 +375,18 @@ function emailText(x) {
   if (!t) t = x.content_preview || "";
   return String(t).slice(0, 4000);
 }
+// Only what the seller wrote this time: cut the quoted history ("On ... wrote:", "> ..." lines, "-----Original Message-----", "From: ... Sent:").
+function latestPart(t) {
+  const lines = String(t).split(/\r?\n/); const out = [];
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i];
+    if (/^\s*>/.test(l)) break;
+    if (/^\s*On .+(wrote:)?\s*$/i.test(l) && /wrote:\s*$/i.test(l + " " + (lines[i + 1] || ""))) break;
+    if (/^\s*-{2,}\s*Original Message\s*-{2,}/i.test(l) || /^\s*From:\s.+/i.test(l) && /^\s*(Sent|Date):/i.test(lines[i + 1] || "")) break;
+    out.push(l);
+  }
+  return out.join("\n").trim().slice(0, 2000);
+}
 async function listReplies(env, url) {
   if (!(typeof env.INSTANTLY_API_KEY === "string" && env.INSTANTLY_API_KEY.length > 10)) return json({ ok: false, error: "no_key" }, 200);
   const since = Date.parse(url.searchParams.get("since") || "") || 0;
@@ -383,7 +395,7 @@ async function listReplies(env, url) {
   if (e.status !== 200) return json({ ok: false, instantlyStatus: e.status, error: e.body && e.body.message }, 200);
   const items = (Array.isArray(e.body.items) ? e.body.items : []).filter((x) => x.ue_type === 2);
   const out = items.map((x) => ({ id: x.id, at: x.timestamp_email || x.timestamp_created, from: x.from_address_email, eaccount: x.eaccount, subject: x.subject,
-    thread: x.thread_id, campaign: x.campaign_id, step: x.step, lead: x.lead, autoReply: !!x.is_auto_reply, text: emailText(x) }))
+    thread: x.thread_id, campaign: x.campaign_id, step: x.step, lead: x.lead, autoReply: !!x.is_auto_reply, latest: latestPart(emailText(x)), text: emailText(x) }))
     .filter((x) => !since || Date.parse(x.at) > since).sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
   return json({ ok: true, readOnly: true, replies: out });
 }
