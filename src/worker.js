@@ -20,13 +20,15 @@ const UTIL = new Set(["Water", "Sewer", "Septic possible", "Electric", "Not sure
 const EMAIL_RE = /^[^@\s]{1,64}@[^@\s]+\.[^@\s]{2,}$/;
 const HOURLY_LIMIT = 5;
 // Land Desk sync agent auth: SHA-256 of the admin key (the key itself is kept in Land Desk, not in code).
-const ADMIN_KEY_SHA256 = "845fc67380bf0fdf052fc9090912142b43fea860a14005048178c6568c435945";
+const ADMIN_KEY_SHA256 = "aac5403a46335dfa6f8e7dacd6c788dba1a07904fed1869e9eb18a247208f35d"; // rotated Dec 3 2026
 const SCHEMA = [
   "CREATE TABLE IF NOT EXISTS site_leads (id TEXT PRIMARY KEY, created TEXT NOT NULL, email TEXT NOT NULL, phone TEXT, first_name TEXT, last_name TEXT, situs TEXT, county TEXT, state TEXT, apn TEXT, acres TEXT, data TEXT NOT NULL, ip_hash TEXT, ua TEXT, country TEXT, synced INTEGER NOT NULL DEFAULT 0, synced_at TEXT)",
   "CREATE INDEX IF NOT EXISTS idx_site_leads_created ON site_leads(created)",
   "CREATE INDEX IF NOT EXISTS idx_site_leads_ip ON site_leads(ip_hash, created)",
   "CREATE INDEX IF NOT EXISTS idx_site_leads_email ON site_leads(email, situs)",
   "CREATE INDEX IF NOT EXISTS idx_site_leads_synced ON site_leads(synced)",
+  "CREATE TABLE IF NOT EXISTS reply_log (approval_id TEXT PRIMARY KEY, at TEXT NOT NULL, reply_to TEXT NOT NULL, to_email TEXT, eaccount TEXT, text TEXT, ok INTEGER NOT NULL DEFAULT 0, detail TEXT)",
+  "CREATE TABLE IF NOT EXISTS optouts (email TEXT PRIMARY KEY, at TEXT NOT NULL, reason TEXT)",
 ];
 let schemaReady = false;
 async function ensureSchema(env) {
@@ -62,6 +64,11 @@ async function handleAdmin(req, env, path) {
   if (path === "/api/admin/tf/lookup" && req.method === "POST") return tracerfyLookup(env, req);
   if (path === "/api/admin/tf/dnc" && req.method === "POST") return tracerfyDncStart(env, req);
   if (path === "/api/admin/tf/dnc" && req.method === "GET") return tracerfyDncResult(env, new URL(req.url));
+  if (path === "/api/admin/ix/replies" && req.method === "GET") return listReplies(env, new URL(req.url));
+  if (path === "/api/admin/ix/optouts" && req.method === "GET") { await ensureSchema(env); const o = await env.DB.prepare("SELECT email, at, reason FROM optouts ORDER BY at DESC LIMIT 500").all(); return json({ ok: true, optouts: o.results }); }
+  if (path === "/api/admin/ix/optout" && req.method === "POST") return optOut(env, req);
+  if (path === "/api/admin/ix/reply" && req.method === "POST") return sendReply(env, req);
+  if (path === "/api/admin/ix/reply-status" && req.method === "GET") return json({ ok: true, sendingEnabled: env.REPLIES_ENABLED === "on" });
   if (path.startsWith("/api/admin/ix/") && req.method === "GET") return handleInstantly(env, path, req);
   if (path === "/api/admin/ix/campaigns/draft" && req.method === "POST") return createDraftCampaign(env, req);
   if (path === "/api/admin/ix/campaigns/draft-copy" && req.method === "POST") return updateDraftCopy(env, req);
@@ -70,7 +77,7 @@ async function handleAdmin(req, env, path) {
 }
 
 // ---- Instantly connector v2 (Nov 30 2026) ----
-// Reads (GET) + two writes, both DRAFT-ONLY: create a campaign as a draft, and replace the copy of a campaign that is still a draft. There is deliberately NO code that activates,
+// Reads (GET) + draft-only writes. Replies: see "Reply agent connector" below (gated by REPLIES_ENABLED). Drafts: create a campaign as a draft, and replace the copy of a campaign that is still a draft. There is deliberately NO code that activates,
 // resumes or sends a campaign, adds leads, or deletes anything. Launch stays a manual step Boss approves.
 // The key lives only in the Cloudflare secret INSTANTLY_API_KEY and is never returned or logged.
 const IX = "https://api.instantly.ai/api/v2";
@@ -353,4 +360,87 @@ async function tracerfyDncResult(env, url) {
   const [h, ...rows] = t.trim().split(/\r?\n/); const cols = h.split(",").map(s => s.trim());
   return json({ ok: true, pending: false, checked: b.phones_checked, clean: b.phones_clean, credits: b.credits_deducted,
     rows: rows.map(l => { const v = l.split(","); const o = {}; cols.forEach((c2, i) => o[c2] = (v[i] || "").trim()); return o; }) });
+}
+
+// ---- Reply agent connector (Dec 3 2026) ----
+// Reads replies; sends ONE reply to ONE received email, only when Boss has turned sending on (Cloudflare variable REPLIES_ENABLED = "on")
+// and the agent passes the id of a Land Desk approval. Every reply is text-only, no links, no money, CAN-SPAM footer added here.
+const SENDER_NAMES = { "arjun@ccinvholdings.com": "Arjun Chaudhari", "parth@ccinvland.com": "Parth Chaudhari" };
+const REPLY_FOOTER = "\n\n--\nChaudhari Investments LLC · 847 Jameson Ct E, Carol Stream, IL 60188\nNot interested? Reply \"no\" and I won't email you again.";
+const MAX_REPLIES_PER_DAY = 30;
+function emailText(x) {
+  const b = x.body || {};
+  let t = typeof b === "string" ? b : (b.text || "");
+  if (!t && b.html) t = String(b.html).replace(/<br\s*\/?>/gi, "\n").replace(/<\/p>/gi, "\n").replace(/<[^>]+>/g, "").replace(/&nbsp;/g, " ").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&#39;/g, "'").replace(/&quot;/g, '"');
+  if (!t) t = x.content_preview || "";
+  return String(t).slice(0, 4000);
+}
+async function listReplies(env, url) {
+  if (!(typeof env.INSTANTLY_API_KEY === "string" && env.INSTANTLY_API_KEY.length > 10)) return json({ ok: false, error: "no_key" }, 200);
+  const since = Date.parse(url.searchParams.get("since") || "") || 0;
+  let e = await ixGet(env, "/emails?limit=100&email_type=received");
+  if (e.status !== 200) e = await ixGet(env, "/emails?limit=100");
+  if (e.status !== 200) return json({ ok: false, instantlyStatus: e.status, error: e.body && e.body.message }, 200);
+  const items = (Array.isArray(e.body.items) ? e.body.items : []).filter((x) => x.ue_type === 2);
+  const out = items.map((x) => ({ id: x.id, at: x.timestamp_email || x.timestamp_created, from: x.from_address_email, eaccount: x.eaccount, subject: x.subject,
+    thread: x.thread_id, campaign: x.campaign_id, step: x.step, lead: x.lead, autoReply: !!x.is_auto_reply, text: emailText(x) }))
+    .filter((x) => !since || Date.parse(x.at) > since).sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
+  return json({ ok: true, readOnly: true, replies: out });
+}
+async function optOut(env, req) {
+  await ensureSchema(env);
+  const c = await req.json().catch(() => null);
+  const email = String((c && c.email) || "").trim().toLowerCase();
+  if (!/^[^@\s]+@[^@\s]+\.[a-z]{2,}$/.test(email)) return json({ ok: false, error: "email" }, 400);
+  await env.DB.prepare("INSERT OR IGNORE INTO optouts (email, at, reason) VALUES (?1, ?2, ?3)").bind(email, new Date().toISOString(), String((c && c.reason) || "").slice(0, 200)).run();
+  let blocked = false, detail;
+  if (typeof env.INSTANTLY_API_KEY === "string" && env.INSTANTLY_API_KEY.length > 10) {
+    const r = await fetch(IX + "/block-lists-entries", { method: "POST", headers: { authorization: "Bearer " + env.INSTANTLY_API_KEY, "content-type": "application/json" }, body: JSON.stringify({ bl_value: email }) });
+    const b = await r.json().catch(() => ({}));
+    blocked = r.status === 200 || /exist/i.test(String(b.message || ""));
+    if (!blocked) detail = b.message || r.status;
+  }
+  return json({ ok: true, email, suppressed: true, instantlyBlocked: blocked, detail });
+}
+function checkReplyText(t) {
+  if (!t || t.length < 2 || t.length > 1200) return "text must be 2-1200 characters";
+  if (/https?:\/\/|www\.|\.com\b/i.test(t)) return "no links";
+  if (/\$|\bdollars?\b|\b\d+(\.\d+)?\s?k\b|\b\d{1,3}(,\d{3})+\b/i.test(t)) return "no money amounts in emails (Boss rule)";
+  if (/\bguarantee|\bpromise\b|\bwill close by\b/i.test(t)) return "no guarantees or promises";
+  return null;
+}
+async function sendReply(env, req) {
+  await ensureSchema(env);
+  if (env.REPLIES_ENABLED !== "on") return json({ ok: false, error: "sending_disabled", note: "Boss turns replies on with the Cloudflare variable REPLIES_ENABLED=on" }, 403);
+  if (!(typeof env.INSTANTLY_API_KEY === "string" && env.INSTANTLY_API_KEY.length > 10)) return json({ ok: false, error: "no_key" }, 200);
+  const c = await req.json().catch(() => null);
+  const approvalId = String((c && c.approvalId) || "");
+  const replyTo = String((c && c.replyToId) || "");
+  const text = String((c && c.text) || "").trim();
+  if (!/^[A-Za-z0-9_\-]{6,80}$/.test(approvalId)) return json({ ok: false, error: "approvalId" }, 400);
+  if (!/^[0-9a-f-]{36}$/i.test(replyTo)) return json({ ok: false, error: "replyToId" }, 400);
+  const bad = checkReplyText(text); if (bad) return json({ ok: false, error: bad }, 400);
+  const done = await env.DB.prepare("SELECT ok FROM reply_log WHERE approval_id=?1").bind(approvalId).first();
+  if (done) return json({ ok: false, error: "already_sent", alreadyOk: !!done.ok }, 409);
+  const today = new Date().toISOString().slice(0, 10);
+  const n = await env.DB.prepare("SELECT COUNT(*) AS n FROM reply_log WHERE ok=1 AND at >= ?1").bind(today).first();
+  if (n && n.n >= MAX_REPLIES_PER_DAY) return json({ ok: false, error: "daily_cap" }, 429);
+  const o = await ixGet(env, "/emails/" + replyTo);
+  if (o.status !== 200) return json({ ok: false, error: "original_not_found" }, 200);
+  const orig = o.body;
+  if (orig.ue_type !== 2) return json({ ok: false, error: "can only answer a reply the seller sent us" }, 400);
+  const eaccount = orig.eaccount;
+  if (!SENDER_NAMES[eaccount]) return json({ ok: false, error: "inbox not allowed" }, 400);
+  const to = String(orig.from_address_email || "").toLowerCase();
+  const opted = await env.DB.prepare("SELECT email FROM optouts WHERE email=?1").bind(to).first();
+  if (opted) return json({ ok: false, error: "recipient opted out" }, 400);
+  const body = text + "\n\n" + SENDER_NAMES[eaccount] + "\nChaudhari Investments" + REPLY_FOOTER;
+  const subject = "Re: " + String(orig.subject || "").replace(/^(re:\s*)+/i, "");
+  const r = await fetch(IX + "/emails/reply", { method: "POST", headers: { authorization: "Bearer " + env.INSTANTLY_API_KEY, "content-type": "application/json" },
+    body: JSON.stringify({ eaccount, reply_to_uuid: replyTo, subject, body: { text: body } }) });
+  const b = await r.json().catch(() => ({}));
+  const ok = r.status === 200;
+  await env.DB.prepare("INSERT INTO reply_log (approval_id, at, reply_to, to_email, eaccount, text, ok, detail) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)")
+    .bind(approvalId, new Date().toISOString(), replyTo, to, eaccount, body, ok ? 1 : 0, ok ? null : String(b.message || r.status)).run();
+  return json({ ok, to, eaccount, subject, instantlyStatus: r.status, error: ok ? undefined : b.message || "instantly_error" });
 }
