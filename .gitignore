@@ -7,3 +7,7 @@ node_modules/
 top20_*.json
 call_list*.json
 lead_writes*.json
+
+# Scout run working files (owner names/addresses) never go to git
+existing.json
+out/
