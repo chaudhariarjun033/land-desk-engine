@@ -29,6 +29,9 @@ const SCHEMA = [
   "CREATE INDEX IF NOT EXISTS idx_site_leads_synced ON site_leads(synced)",
   "CREATE TABLE IF NOT EXISTS reply_log (approval_id TEXT PRIMARY KEY, at TEXT NOT NULL, reply_to TEXT NOT NULL, to_email TEXT, eaccount TEXT, text TEXT, ok INTEGER NOT NULL DEFAULT 0, detail TEXT)",
   "CREATE TABLE IF NOT EXISTS optouts (email TEXT PRIMARY KEY, at TEXT NOT NULL, reason TEXT)",
+  "CREATE TABLE IF NOT EXISTS verified (email TEXT PRIMARY KEY, status TEXT NOT NULL, catch_all INTEGER, at TEXT NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS lead_adds (email TEXT NOT NULL, campaign TEXT NOT NULL, at TEXT NOT NULL, lead_id TEXT, PRIMARY KEY (email, campaign))",
+  "CREATE TABLE IF NOT EXISTS actions_log (at TEXT NOT NULL, action TEXT NOT NULL, detail TEXT)",
 ];
 let schemaReady = false;
 async function ensureSchema(env) {
@@ -65,6 +68,13 @@ async function handleAdmin(req, env, path) {
   if (path === "/api/admin/tf/dnc" && req.method === "POST") return tracerfyDncStart(env, req);
   if (path === "/api/admin/tf/dnc" && req.method === "GET") return tracerfyDncResult(env, new URL(req.url));
   if (path === "/api/admin/ix/replies" && req.method === "GET") return listReplies(env, new URL(req.url));
+  if (path === "/api/admin/ix/verify" && req.method === "POST") return verifyEmails(env, req);
+  if (path === "/api/admin/ix/verify" && req.method === "GET") return verifyStatus(env, new URL(req.url));
+  if (path === "/api/admin/ix/pause" && req.method === "POST") return pauseCampaign(env, req);
+  if (path === "/api/admin/ix/health" && req.method === "GET") return campaignHealth(env, new URL(req.url));
+  if (path === "/api/admin/ix/adds" && req.method === "GET") { await ensureSchema(env); const since = new Date(Date.now() - 7 * 864e5).toISOString(); const a = await env.DB.prepare("SELECT campaign, COUNT(*) AS n FROM lead_adds WHERE at >= ?1 GROUP BY campaign").bind(since).all(); return json({ ok: true, last7days: a.results, weeklyCap: WEEKLY_LIVE_ADD_CAP }); }
+  if (path === "/api/admin/tf/batch" && req.method === "POST") return tracerfyBatch(env, req);
+  if (path === "/api/admin/tf/queue" && req.method === "GET") return tracerfyQueue(env, new URL(req.url));
   if (path === "/api/admin/ix/optouts" && req.method === "GET") { await ensureSchema(env); const o = await env.DB.prepare("SELECT email, at, reason FROM optouts ORDER BY at DESC LIMIT 500").all(); return json({ ok: true, optouts: o.results }); }
   if (path === "/api/admin/ix/optout" && req.method === "POST") return optOut(env, req);
   if (path === "/api/admin/ix/reply" && req.method === "POST") return sendReply(env, req);
@@ -160,18 +170,32 @@ async function addLeadsToDraft(env, req) {
   if (!c || !/^[0-9a-f-]{36}$/i.test(c.campaignId || "") || !Array.isArray(c.leads) || !c.leads.length || c.leads.length > 50) return json({ ok: false, error: "campaignId + 1-50 leads" }, 400);
   const cur = await ixGet(env, "/campaigns/" + c.campaignId);
   if (cur.status !== 200) return json({ ok: false, error: "campaign_not_found" }, 200);
-  if (cur.body.status !== 0) return json({ ok: false, error: "campaign is not a draft" }, 200);
+  const live = cur.body.status !== 0;
+  if (live && !LIVE_CAMPAIGNS.has(c.campaignId)) return json({ ok: false, error: "campaign is not a draft and not on the Boss-approved live list" }, 200);
+  await ensureSchema(env);
+  if (live) {
+    const since = new Date(Date.now() - 7 * 864e5).toISOString();
+    const n = await env.DB.prepare("SELECT COUNT(*) AS n FROM lead_adds WHERE campaign=?1 AND at >= ?2").bind(c.campaignId, since).first();
+    if ((n ? n.n : 0) + c.leads.length > WEEKLY_LIVE_ADD_CAP) return json({ ok: false, error: "weekly_cap", cap: WEEKLY_LIVE_ADD_CAP, used: n ? n.n : 0 }, 429);
+  }
   const results = [];
   for (const l of c.leads) {
     const email = String(l.email || "").trim().toLowerCase();
     if (!/^[^@\s]+@[^@\s]+\.[a-z]{2,}$/.test(email) || !String(l.firstName || "").trim()) { results.push({ email, ok: false, error: "email/firstName" }); continue; }
+    if (await env.DB.prepare("SELECT 1 FROM optouts WHERE email=?1").bind(email).first()) { results.push({ email, ok: false, error: "opted out" }); continue; }
+    if (live) {
+      const v = await env.DB.prepare("SELECT status, at FROM verified WHERE email=?1").bind(email).first();
+      if (!v || v.status !== "verified" || Date.now() - Date.parse(v.at) > 30 * 864e5) { results.push({ email, ok: false, error: "not verified in the last 30 days" }); continue; }
+      if (await env.DB.prepare("SELECT 1 FROM lead_adds WHERE email=?1").bind(email).first()) { results.push({ email, ok: false, error: "already added once" }); continue; }
+    }
     const vars = {}; for (const k of VAR_KEYS) if (l[k] != null) vars[k] = String(l[k]);
     const r = await fetch(IX + "/leads", { method: "POST", headers: { authorization: "Bearer " + env.INSTANTLY_API_KEY, "content-type": "application/json" },
       body: JSON.stringify({ campaign: c.campaignId, email, first_name: String(l.firstName).trim(), last_name: String(l.lastName || "").trim(), custom_variables: vars, skip_if_in_workspace: true }) });
     const out = await r.json().catch(() => ({}));
     results.push({ email, ok: r.status === 200, id: out.id, error: r.status === 200 ? undefined : out.message || r.status });
+    if (r.status === 200) await env.DB.prepare("INSERT OR IGNORE INTO lead_adds (email, campaign, at, lead_id) VALUES (?1,?2,?3,?4)").bind(email, c.campaignId, new Date().toISOString(), String(l.leadId || "")).run();
   }
-  return json({ ok: results.every((x) => x.ok), results });
+  return json({ ok: results.every((x) => x.ok), live, results });
 }
 const SENDERS = new Set(["arjun@ccinvholdings.com", "parth@ccinvland.com"]);
 async function createDraftCampaign(env, req) {
@@ -455,4 +479,88 @@ async function sendReply(env, req) {
   await env.DB.prepare("INSERT INTO reply_log (approval_id, at, reply_to, to_email, eaccount, text, ok, detail) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)")
     .bind(approvalId, new Date().toISOString(), replyTo, to, eaccount, body, ok ? 1 : 0, ok ? null : String(b.message || r.status)).run();
   return json({ ok, to, eaccount, subject, instantlyStatus: r.status, error: ok ? undefined : b.message || "instantly_error" });
+}
+
+// ---- Automation connector (Dec 4 2026, Boss OK) ----
+// Leads may be added to a RUNNING campaign only if it is on this list, only verified emails, max 150 a week, each email once ever.
+const LIVE_CAMPAIGNS = new Set(["fc2a63b9-d7d8-4ee5-8981-57c93cff442d"]); // FL-Marion-Regular-v3
+const WEEKLY_LIVE_ADD_CAP = 150;
+async function logAction(env, action, detail) { try { await env.DB.prepare("INSERT INTO actions_log (at, action, detail) VALUES (?1,?2,?3)").bind(new Date().toISOString(), action, String(detail).slice(0, 500)).run(); } catch (e) {} }
+async function verifyEmails(env, req) {
+  await ensureSchema(env);
+  if (!(typeof env.INSTANTLY_API_KEY === "string" && env.INSTANTLY_API_KEY.length > 10)) return json({ ok: false, error: "no_key" }, 200);
+  const c = await req.json().catch(() => null);
+  const emails = (c && Array.isArray(c.emails) ? c.emails : []).map((e) => String(e).trim().toLowerCase()).filter((e) => /^[^@\s]+@[^@\s]+\.[a-z]{2,}$/.test(e));
+  if (!emails.length || emails.length > 50) return json({ ok: false, error: "emails 1-50" }, 400);
+  const out = [];
+  for (const email of emails) {
+    const have = await env.DB.prepare("SELECT status, at FROM verified WHERE email=?1").bind(email).first();
+    if (have && have.status !== "pending" && Date.now() - Date.parse(have.at) < 30 * 864e5) { out.push({ email, status: have.status, cached: true }); continue; }
+    const r = await fetch(IX + "/email-verification", { method: "POST", headers: { authorization: "Bearer " + env.INSTANTLY_API_KEY, "content-type": "application/json" }, body: JSON.stringify({ email }) });
+    const b = await r.json().catch(() => ({}));
+    const status = String(b.verification_status || (r.status === 200 ? "unknown" : "error"));
+    if (r.status === 200) await env.DB.prepare("INSERT OR REPLACE INTO verified (email, status, catch_all, at) VALUES (?1,?2,?3,?4)").bind(email, status, b.catch_all ? 1 : 0, new Date().toISOString()).run();
+    out.push({ email, status, catchAll: !!b.catch_all, httpStatus: r.status, error: r.status === 200 ? undefined : b.message });
+  }
+  return json({ ok: true, results: out });
+}
+async function verifyStatus(env, url) {
+  await ensureSchema(env);
+  const email = String(url.searchParams.get("email") || "").trim().toLowerCase();
+  if (!/^[^@\s]+@[^@\s]+\.[a-z]{2,}$/.test(email)) return json({ ok: false, error: "email" }, 400);
+  const r = await ixGet(env, "/email-verification/" + encodeURIComponent(email));
+  const status = String((r.body && r.body.verification_status) || "unknown");
+  if (r.status === 200) await env.DB.prepare("INSERT OR REPLACE INTO verified (email, status, catch_all, at) VALUES (?1,?2,?3,?4)").bind(email, status, r.body.catch_all ? 1 : 0, new Date().toISOString()).run();
+  return json({ ok: r.status === 200, email, status, catchAll: !!(r.body && r.body.catch_all) });
+}
+// Pause only (never resume/activate). Used by Watchdog when bounces or complaints spike.
+async function pauseCampaign(env, req) {
+  await ensureSchema(env);
+  const c = await req.json().catch(() => null);
+  const id = String((c && c.campaignId) || "");
+  if (!/^[0-9a-f-]{36}$/i.test(id)) return json({ ok: false, error: "campaignId" }, 400);
+  const r = await fetch(IX + "/campaigns/" + id + "/pause", { method: "POST", headers: { authorization: "Bearer " + env.INSTANTLY_API_KEY } });
+  const b = await r.json().catch(() => ({}));
+  await logAction(env, "pause", id + " " + String((c && c.reason) || "") + " -> " + r.status);
+  return json({ ok: r.status === 200, campaignId: id, status: b.status, instantlyStatus: r.status, error: r.status === 200 ? undefined : b.message });
+}
+async function campaignHealth(env, url) {
+  const id = String(url.searchParams.get("campaign") || "");
+  if (!/^[0-9a-f-]{36}$/i.test(id)) return json({ ok: false, error: "campaign" }, 400);
+  const a = await ixGet(env, "/campaigns/analytics?id=" + id);
+  const row = Array.isArray(a.body) ? a.body[0] : (a.body && a.body.items ? a.body.items[0] : a.body);
+  if (a.status !== 200 || !row) return json({ ok: false, instantlyStatus: a.status, error: a.body && a.body.message }, 200);
+  const sent = row.emails_sent_count || 0, bounced = row.bounced_count || 0, unsub = row.unsubscribed_count || 0, replies = row.reply_count || 0;
+  return json({ ok: true, campaign: id, status: row.campaign_status, sent, bounced, unsubscribed: unsub, replies, leads: row.leads_count, contacted: row.contacted_count, completed: row.completed_count,
+    bounceRate: sent ? +(bounced / sent * 100).toFixed(2) : 0, unsubRate: sent ? +(unsub / sent * 100).toFixed(2) : 0, replyRate: sent ? +(replies / sent * 100).toFixed(2) : 0 });
+}
+// Tracerfy batch (normal trace, 1 credit per lead). Max 300 records. Joined back by mail address + last name.
+async function tracerfyBatch(env, req) {
+  const k = tfKey(env); if (!k) return json({ ok: false, error: "no_key" }, 200);
+  const c = await req.json().catch(() => null);
+  const recs = c && Array.isArray(c.records) ? c.records : [];
+  if (!recs.length || recs.length > 300) return json({ ok: false, error: "records 1-300" }, 400);
+  const rows = recs.filter((x) => x.address && x.city && x.state && x.first_name && x.last_name).map((x) => ({ address: x.address, city: x.city, state: x.state, zip: x.zip || "", first_name: x.first_name, last_name: x.last_name,
+    mail_address: x.address, mail_city: x.city, mail_state: x.state, mail_zip: x.zip || "" }));
+  const fd = new FormData();
+  fd.append("json_data", JSON.stringify(rows));
+  for (const [f, v] of [["address_column", "address"], ["city_column", "city"], ["state_column", "state"], ["zip_column", "zip"], ["first_name_column", "first_name"], ["last_name_column", "last_name"],
+    ["mail_address_column", "mail_address"], ["mail_city_column", "mail_city"], ["mail_state_column", "mail_state"], ["mailing_zip_column", "mail_zip"], ["trace_type", "normal"]]) fd.append(f, v);
+  const r = await fetch(TF + "/v1/api/trace/", { method: "POST", headers: { authorization: "Bearer " + k }, body: fd });
+  const b = await r.json().catch(() => ({}));
+  return json({ ok: r.ok, httpStatus: r.status, queueId: b.queue_id, rows: rows.length, wait: b.estimated_wait_seconds, error: r.ok ? undefined : b });
+}
+async function tracerfyQueue(env, url) {
+  const k = tfKey(env); if (!k) return json({ ok: false, error: "no_key" }, 200);
+  const id = String(url.searchParams.get("id") || "").replace(/[^0-9]/g, ""); if (!id) return json({ ok: false, error: "id" }, 400);
+  const q = await fetch(TF + "/v1/api/queues/", { headers: { authorization: "Bearer " + k } });
+  const ql = await q.json().catch(() => []);
+  const me = (Array.isArray(ql) ? ql : []).find((x) => String(x.id) === id);
+  if (me && me.pending) return json({ ok: true, pending: true });
+  const r = await fetch(TF + "/v1/api/queue/" + id, { headers: { authorization: "Bearer " + k } });
+  const b = await r.json().catch(() => null);
+  if (!Array.isArray(b)) return json({ ok: false, httpStatus: r.status, pending: !me, raw: b && typeof b === "object" ? b : undefined }, 200);
+  const pick = (x, pre, n) => Array.from({ length: n }, (_, i) => x[pre + (i + 1)]).filter(Boolean);
+  return json({ ok: true, pending: false, credits: me && me.credits_deducted, rows: b.map((x) => ({ first: x.first_name, last: x.last_name, mail: x.mail_address, city: x.mail_city || x.city, state: x.mail_state || x.state,
+    primary: x.primary_phone, primaryType: x.primary_phone_type, mobiles: pick(x, "mobile_", 5), landlines: pick(x, "landline_", 3), emails: pick(x, "email_", 5) })) });
 }
